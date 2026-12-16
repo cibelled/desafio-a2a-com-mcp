@@ -85,6 +85,19 @@ def conflitos(sala: str, ini: datetime, fi: datetime) -> list[Reserva]:
     ]
 
 
+def alternativas(sala: str, ini: datetime, fi: datetime, limite: int = 3) -> list[str]:
+    """Salas livres no intervalo com capacidade >= a da pedida (exceto ela),
+    por capacidade crescente e, no empate, por id."""
+    minima = SALAS[sala]["capacidade"]
+    livres = [
+        s
+        for s in SALAS.values()
+        if s["id"] != sala and s["capacidade"] >= minima and not conflitos(s["id"], ini, fi)
+    ]
+    livres.sort(key=lambda s: (s["capacidade"], s["id"]))
+    return [s["id"] for s in livres[:limite]]
+
+
 def _proximo_id() -> str:
     maior = max((int(r.id.rsplit("-", 1)[1]) for r in _reservas), default=0)
     return f"res-{maior + 1:04d}"

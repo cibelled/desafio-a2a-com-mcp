@@ -1,6 +1,8 @@
 """Servidor MCP "central-de-salas": Streamable HTTP, stateless, em /mcp.
 
     python servidor-mcp/servidor.py          # porta 7301, ou MCP_PORT
+
+Exige REQUEST_STATE_SECRET (>= 32 bytes) para selar o requestState do MRTR.
 """
 
 from __future__ import annotations
@@ -9,11 +11,19 @@ import json
 import os
 import socket
 import sys
+from typing import Annotated, Literal
 
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import (
+    AcceptedElicitation,
+    Elicit,
+    ElicitationResult,
+    MCPServer,
+    RequestStateSecurity,
+    Resolve,
+)
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, create_model
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import dominio
@@ -21,8 +31,34 @@ from dominio import ErroDeRegra
 
 HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 PORTA = int(os.environ.get("MCP_PORT", "7301"))
+VALIDADE_DO_ESTADO = 600  # segundos; o enunciado pede entre 5 e 30 minutos
 
-mcp = MCPServer("central-de-salas", version="1.0.0")
+
+def _segredo_do_estado() -> bytes:
+    """REQUEST_STATE_SECRET obrigatorio: sem ele (ou curto demais) o servidor nao sobe."""
+    valor = os.environ.get("REQUEST_STATE_SECRET", "").strip()
+    try:
+        # O formato recomendado e token_hex(32): mede a aleatoriedade, nao os caracteres.
+        bruto = bytes.fromhex(valor)
+    except ValueError:
+        bruto = valor.encode()
+    if len(bruto) < 32:
+        motivo = "nao definida" if not valor else f"com {len(bruto)} bytes"
+        print(
+            f"[mcp] REQUEST_STATE_SECRET {motivo}: sao necessarios ao menos 32 bytes de aleatoriedade.\n"
+            '[mcp] Gere com: python -c "import secrets; print(secrets.token_hex(32))"',
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+    return bruto
+
+
+mcp = MCPServer(
+    "central-de-salas",
+    version="1.0.0",
+    request_state_security=RequestStateSecurity(keys=[_segredo_do_estado()], ttl=VALIDADE_DO_ESTADO),
+)
 
 
 class SalaOut(BaseModel):
@@ -51,7 +87,7 @@ class Disponibilidade(BaseModel):
 
 class ReservaOut(BaseModel):
     reserva: str | None = None
-    reservado: bool = True
+    reservado: bool
     sala: str | None = None
     inicio: str | None = None
     fim: str | None = None
@@ -86,17 +122,67 @@ async def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponi
     )
 
 
-@mcp.tool()
-async def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> ReservaOut:
-    """Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar."""
+class Escolha(BaseModel):
+    """Sala em que a reserva sera feita: a pedida, ou a alternativa escolhida no conflito."""
+
+    # Schema da elicitation sem "title" no topo, como em exemplos/wire/03.
+    model_config = ConfigDict(json_schema_extra=lambda schema: schema.pop("title", None))
+
+    sala: str
+
+
+def _schema_de_escolha(opcoes: list[str]) -> type[Escolha]:
+    """Schema plano com `sala` restrita as alternativas, na ordem dada (enum; const se for uma so)."""
+    return create_model(
+        "Escolha",
+        __base__=Escolha,
+        sala=(Literal[tuple(opcoes)], Field(title="Sala", description="Sala alternativa escolhida")),
+    )
+
+
+async def escolha_de_sala(sala: str, inicio: str, fim: str) -> Escolha | Elicit[Escolha]:
+    """Resolver do MRTR. Roda de novo a cada rodada, a partir dos argumentos (que o
+    RequestStateBoundary amarra ao requestState): nada fica em memoria entre o
+    input_required e o retry. A resposta so vale se a pergunta recalculada for identica."""
     ini, fi = _validar(sala, inicio, fim)
-    if dominio.conflitos(sala, ini, fi):
-        # Provisorio: o MRTR (input_required com alternativas) entra na proxima etapa.
-        raise ToolError("Conflito: a sala ja esta reservada nesse intervalo")
+    if not dominio.conflitos(sala, ini, fi):
+        return Escolha(sala=sala)
+    opcoes = dominio.alternativas(sala, ini, fi)
+    if not opcoes:
+        # Sem pergunta, e portanto sem checagem de capability (-32021).
+        raise ToolError("Sem alternativas disponiveis no intervalo")
+    return Elicit(
+        "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
+        _schema_de_escolha(opcoes),
+    )
+
+
+@mcp.tool()
+async def reservar_sala(
+    sala: str,
+    inicio: str,
+    fim: str,
+    responsavel: str,
+    escolha: Annotated[ElicitationResult[Escolha], Resolve(escolha_de_sala)],
+) -> ReservaOut:
+    """Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar."""
+    if not isinstance(escolha, AcceptedElicitation):
+        # decline ou cancel: conclui sem reservar, e nao e erro.
+        return ReservaOut(reservado=False, motivo="recusado")
+    ini, fi = _validar(sala, inicio, fim)
+    destino = escolha.data.sala
+    # Revalida no corpo: a pedida precisa estar livre; uma alternativa, continuar entre as calculadas.
+    if destino == sala:
+        disponivel = not dominio.conflitos(sala, ini, fi)
+    else:
+        disponivel = destino in dominio.alternativas(sala, ini, fi)
+    if not disponivel:
+        raise ToolError(f"Sala indisponivel no intervalo: {destino}")
     # Sem await entre a checagem e a escrita: nenhuma outra corrotina intercala.
-    reserva = dominio.criar_reserva(sala, ini, fi, responsavel)
+    reserva = dominio.criar_reserva(destino, ini, fi, responsavel)
     return ReservaOut(
         reserva=reserva.id,
+        reservado=True,
         sala=reserva.sala,
         inicio=reserva.inicio,
         fim=reserva.fim,
