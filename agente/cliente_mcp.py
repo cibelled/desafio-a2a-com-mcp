@@ -72,14 +72,18 @@ async def _nunca_responder(context: Any, params: Any) -> ElicitResult:
     raise RuntimeError("o agente nunca responde elicitation sozinho: o input_required deve subir para a Task A2A")
 
 
+def normalizar_traceparent(traceparent: str | None) -> str:
+    """O traceparent recebido, se valido; senao, a raiz de um trace novo."""
+    m = _TRACEPARENT.match(traceparent or "")
+    if m is None or m[1] == "0" * 32:
+        return f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01"
+    return m[0]
+
+
 def _rastro(traceparent: str | None) -> Callable[[], dict[str, Any]]:
     """_meta por request: mesmo trace-id (e flags) do traceparent recebido, span-id novo.
     Sem traceparent valido, abre um trace novo, comum a todos os requests da chamada."""
-    m = _TRACEPARENT.match(traceparent or "")
-    if m is None or m[1] == "0" * 32:
-        trace_id, flags = secrets.token_hex(16), "01"
-    else:
-        trace_id, flags = m[1], m[3]
+    _, trace_id, _, flags = normalizar_traceparent(traceparent).split("-")
     return lambda: {"traceparent": f"00-{trace_id}-{secrets.token_hex(8)}-{flags}"}
 
 

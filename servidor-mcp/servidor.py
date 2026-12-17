@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 import uvicorn
 from mcp.server.mcpserver import (
     AcceptedElicitation,
+    Context,
     Elicit,
     ElicitationResult,
     MCPServer,
@@ -23,6 +24,7 @@ from mcp.server.mcpserver import (
     Resolve,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ElicitResult
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -140,10 +142,10 @@ def _schema_de_escolha(opcoes: list[str]) -> type[Escolha]:
     )
 
 
-async def escolha_de_sala(sala: str, inicio: str, fim: str) -> Escolha | Elicit[Escolha]:
+async def escolha_de_sala(ctx: Context, sala: str, inicio: str, fim: str) -> Escolha | Elicit[Escolha]:
     """Resolver do MRTR. Roda de novo a cada rodada, a partir dos argumentos (que o
     RequestStateBoundary amarra ao requestState): nada fica em memoria entre o
-    input_required e o retry. A resposta so vale se a pergunta recalculada for identica."""
+    input_required e o retry."""
     ini, fi = _validar(sala, inicio, fim)
     if not dominio.conflitos(sala, ini, fi):
         return Escolha(sala=sala)
@@ -151,10 +153,38 @@ async def escolha_de_sala(sala: str, inicio: str, fim: str) -> Escolha | Elicit[
     if not opcoes:
         # Sem pergunta, e portanto sem checagem de capability (-32021).
         raise ToolError("Sem alternativas disponiveis no intervalo")
+    escolhida = _escolha_ainda_valida(ctx, opcoes)
+    if escolhida is not None:
+        return Escolha(sala=escolhida)
+    # Primeira rodada, recusa, ou resposta que nao serve mais: o caminho do SDK
+    # (checagem de capability, digest da pergunta, decline/cancel).
     return Elicit(
         "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
         _schema_de_escolha(opcoes),
     )
+
+
+def _escolha_ainda_valida(ctx: Context, opcoes: list[str]) -> str | None:
+    """A sala aceita no retry, se ela ainda estiver entre as alternativas atuais.
+
+    Sem isso, um retry cujas alternativas mudaram (por exemplo, depois de um restart
+    que apagou reservas em memoria) e refeito como pergunta nova, mesmo quando a
+    sala escolhida continua livre. Duas condicoes, e as duas sao obrigatorias:
+    - requestState presente: o RequestStateBoundary ja o verificou (AEAD, validade,
+      amarracao a tool e aos argumentos) antes de o resolver rodar. Sem ele, o
+      inputResponses seria uma resposta forjada pelo cliente a uma pergunta que o
+      servidor nunca fez, e nada amarraria a escolha a este pedido.
+    - uma unica resposta, accept, com a sala entre as alternativas calculadas agora:
+      a resposta antiga nao e confiavel por si, so a regra atual decide o que vale.
+    """
+    respostas = ctx.input_responses
+    if ctx.request_state is None or not respostas or len(respostas) != 1:
+        return None
+    resposta = next(iter(respostas.values()))
+    if not isinstance(resposta, ElicitResult) or resposta.action != "accept" or not resposta.content:
+        return None
+    escolhida = resposta.content.get("sala")
+    return escolhida if escolhida in opcoes else None
 
 
 @mcp.tool()

@@ -5,6 +5,7 @@ description = "A Ponte: servidor MCP de salas e agente A2A que o consome por den
 requires-python = ">=3.10"
 # Versoes travadas. Sem SDK de LLM: o agente decide por regra.
 dependencies = [
+    "a2a-sdk[http-server]==1.4.1",
     "mcp==2.3.0",
     "pydantic==2.14.4",
     "starlette==1.10.0",
