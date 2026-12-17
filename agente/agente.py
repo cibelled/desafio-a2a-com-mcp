@@ -209,6 +209,11 @@ def _sockets_de_loopback(porta: int) -> list[socket.socket]:
     for familia, endereco in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         try:
             s = socket.socket(familia, socket.SOCK_STREAM)
+            # Linux/macOS: sem isso, reiniciar logo apos matar o processo falha com
+            # "Address already in use" (porta em TIME_WAIT). No Windows, SO_REUSEADDR
+            # deixaria outro processo ocupar a porta em uso, entao fica de fora.
+            if sys.platform != "win32":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((endereco, porta))
         except OSError:
             if familia == socket.AF_INET:
