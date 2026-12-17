@@ -198,7 +198,7 @@ def politica_de_uso() -> str:
 
 
 def _registrar(corpo: bytes) -> None:
-    """Uma linha no stderr por request: metodo, id, traceparent (e a tool ou a uri, quando houver)."""
+    """Uma linha no stderr por request: metodo, id, traceparent, caps (e a tool ou a uri, quando houver)."""
     try:
         msg = json.loads(corpo)
     except ValueError:
@@ -209,7 +209,11 @@ def _registrar(corpo: bytes) -> None:
         return
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
     meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-    linha = f"[mcp] metodo={msg.get('method')} id={json.dumps(msg.get('id'))} traceparent={meta.get('traceparent', '-')}"
+    caps = meta.get("io.modelcontextprotocol/clientCapabilities")
+    linha = (
+        f"[mcp] metodo={msg.get('method')} id={json.dumps(msg.get('id'))} traceparent={meta.get('traceparent', '-')}"
+        f" caps={'-' if caps is None else json.dumps(caps, separators=(',', ':'))}"
+    )
     if msg.get("method") == "tools/call":
         linha += f" tool={params.get('name')}"
     elif msg.get("method") == "resources/read":
